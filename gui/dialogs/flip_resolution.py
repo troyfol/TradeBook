@@ -23,6 +23,7 @@ Four outcomes:
 """
 from __future__ import annotations
 
+import html
 from typing import Optional
 
 from PySide6.QtCore import Qt
@@ -55,9 +56,12 @@ class FlipResolutionDialog(QDialog):
         heading.setTextFormat(Qt.TextFormat.RichText)
 
         opposite = "Short" if flip.direction == "Long" else "Long"
+        where = (
+            f" in account {html.escape(flip.account)}" if flip.account else ""
+        )
         detail = QLabel(
             f"The {flip.type} on "
-            f"{flip.entered_at:%Y-%m-%d %H:%M:%S} closed "
+            f"{flip.entered_at:%Y-%m-%d %H:%M:%S}{where} closed "
             f"<b>{flip.fill_shares:,}</b> share(s) against a "
             f"<b>{flip.position_shares:,}</b>-share {flip.direction} "
             f"position, leaving <b>{flip.excess_shares:,}</b> unmatched.<br><br>"

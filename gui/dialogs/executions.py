@@ -32,6 +32,7 @@ from config import (
     TYPE_BUY, TYPE_SELL, TYPE_SELL_SHORT, TYPE_BUY_TO_COVER,
 )
 from ingest import db_manager
+from ingest.tradestation_parser import normalize_account
 from ingest.trade_builder import (
     RESOLUTION_CLOSE_TO_PNL, RESOLUTION_DELETE_EXTRA, RESOLUTION_LEAVE_OPEN,
     RESOLUTION_LABELS,
@@ -60,11 +61,12 @@ class ExecutionsModel(QAbstractTableModel):
         ("qty_filled", "Qty Filled"),
         ("commission", "Commission"),
         ("trade_id", "Trade"),
+        ("account", "Account"),
     ]
 
     _EDITABLE = {
         "entered_at", "type", "raw_symbol", "filled_price",
-        "qty_filled", "commission",
+        "qty_filled", "commission", "account",
     }
     _RIGHT_ALIGNED = {"filled_price", "qty_filled", "commission", "trade_id"}
 
@@ -244,6 +246,8 @@ def _parse_edit(key: str, value: Any) -> Any:
         return n if n >= 0 else _INVALID
     if key == "raw_symbol":
         return s.upper()
+    if key == "account":
+        return normalize_account(s)
     return s
 
 
@@ -252,9 +256,12 @@ class ExecutionsDialog(QDialog):
 
     def __init__(self, get_conn: Callable, parent=None,
                  ungrouped_only: bool = False,
-                 trade_ids: Optional[list[int]] = None):
+                 trade_ids: Optional[list[int]] = None,
+                 accounts: Optional[list[str]] = None):
         super().__init__(parent)
         self._get_conn = get_conn
+        # The window's account filter; None = all accounts.
+        self._accounts = accounts
         # When the Trades tab has rows selected, only those trades' fills
         # are listed — the manager mirrors what's actually in the trade
         # section rather than showing an unrelated wall of executions.
@@ -360,6 +367,7 @@ class ExecutionsDialog(QDialog):
             contested_only=self.chk_contested.isChecked(),
             symbol=self.filter_edit.text() or None,
             trade_ids=self._trade_ids,
+            accounts=self._accounts,
         )
         self.model.set_rows(rows)
         n_orphan = sum(1 for r in rows if r.get("trade_id") is None)

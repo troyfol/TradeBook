@@ -1,8 +1,11 @@
 """Parser for TradeStation sequential order exports (paste or CSV).
 
-Input format: tab-delimited, 12 columns:
+Input format: tab-delimited, 12 columns plus an optional 13th:
     Entered | Type | Symbol | Order Status | Stop | Limit | Filled Price |
-    Quantity | Filled/Canceled | Qty Filled | Qty Left | Commission
+    Quantity | Filled/Canceled | Qty Filled | Qty Left | Commission |
+    Account (optional)
+
+Rows without an account parse exactly as before and carry ``account=""``.
 
 Tolerant of:
     - leading/trailing blank lines
@@ -13,7 +16,8 @@ Tolerant of:
 
 Returns rich dicts keyed by canonical field names. Also computes `import_hash`
 per row for dedup, using a SHA1 of entered_at|symbol|type|filled_price|quantity|
-filled_canceled_at to disambiguate identical partial fills.
+filled_canceled_at to disambiguate identical partial fills. The account joins
+the hash when the row has one, so the same fill in two accounts stays two fills.
 """
 from __future__ import annotations
 
@@ -30,6 +34,9 @@ from config import TS_DATETIME_FORMAT, STATUS_FILLED
 _SYMBOL_RE = re.compile(r"^([A-Z]+)(?:\.([A-Z])|\(([A-Z]+)\))?$")
 
 EXPECTED_COLS = 12
+# Index of the optional Account cell — the first one past the fixed columns.
+ACCOUNT_COL = EXPECTED_COLS
+_ACCOUNT_HEADER_RE = re.compile(r"\bacc(?:oun)?t", re.IGNORECASE)
 
 
 @dataclass
@@ -119,11 +126,24 @@ def _parse_datetime(s: str) -> Optional[datetime]:
     return datetime.strptime(s, TS_DATETIME_FORMAT)
 
 
+def normalize_account(value: Optional[str]) -> str:
+    """Canonical form of an account label: trimmed, single-spaced, or "".
+
+    Kept as text on purpose — account numbers can carry letters or
+    leading zeros, and they are labels rather than quantities.
+    """
+    return " ".join(str(value or "").split())
+
+
 def compute_import_hash(row: dict) -> str:
     """SHA1 over fields that identify a unique fill.
 
     Includes filled_canceled_at so two identical partial fills at the same
     entered_at/price/qty don't collide when they differ on fill timestamp.
+
+    The account is appended only when there is one. That keeps the hash of
+    every account-less fill identical to what earlier versions stored, so
+    an upgraded database still recognises a re-paste of its old exports.
 
     Public so callers that edit an execution after parsing (e.g. the
     New Trade preview's inline editor) can refresh the hash before
@@ -131,15 +151,18 @@ def compute_import_hash(row: dict) -> str:
     """
     entered = row["entered_at"].isoformat() if row["entered_at"] else ""
     fc = row["filled_canceled_at"].isoformat() if row["filled_canceled_at"] else ""
-    key = "|".join([
+    parts = [
         entered,
         row["symbol"] or "",
         row["type"] or "",
         f"{row['filled_price']:.6f}" if row["filled_price"] is not None else "",
         str(row["quantity"]),
         fc,
-    ])
-    return hashlib.sha1(key.encode("utf-8")).hexdigest()
+    ]
+    account = normalize_account(row.get("account"))
+    if account:
+        parts.append(account)
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
 
 
 # Backwards-compat alias — internal callers still reference the
@@ -163,10 +186,32 @@ def _is_header_row(cells: list[str]) -> bool:
     return bool(cells) and cells[0].lower() == "entered"
 
 
-def _parse_row(cells: list[str]) -> dict:
+def _account_col_from_header(cells: list[str]) -> Optional[int]:
+    """Which column holds the account, going by a pasted header row.
+
+    A header that stops at Commission says nothing about the 13th column,
+    so the default position stands. A header that does name later columns
+    is believed: if none of them is an account, there isn't one.
+    """
+    extra = cells[EXPECTED_COLS:]
+    if not extra:
+        return ACCOUNT_COL
+    for i, name in enumerate(extra, start=EXPECTED_COLS):
+        if _ACCOUNT_HEADER_RE.search(name):
+            return i
+    return None
+
+
+def _parse_row(
+    cells: list[str], account_col: Optional[int] = ACCOUNT_COL,
+) -> dict:
     if len(cells) < EXPECTED_COLS:
         raise ValueError(f"expected {EXPECTED_COLS} columns, got {len(cells)}")
-    # if more than expected, trim to first EXPECTED_COLS
+    account = (
+        normalize_account(cells[account_col])
+        if account_col is not None and len(cells) > account_col else ""
+    )
+    # Anything else past the fixed columns is ignored.
     cells = cells[:EXPECTED_COLS]
     (entered_s, type_, raw_sym, status, stop_s, limit_s,
      fp_s, qty_s, fc_s, qf_s, ql_s, comm_s) = cells
@@ -197,6 +242,7 @@ def _parse_row(cells: list[str]) -> dict:
         "qty_filled": _parse_int(qf_s),
         "qty_left": _parse_int(ql_s),
         "commission": _parse_money(comm_s),
+        "account": account,
     }
     row["import_hash"] = _compute_import_hash(row)
     return row
@@ -211,6 +257,7 @@ def parse_paste(text: str) -> tuple[list[dict], list[ParseError]]:
     """
     executions: list[dict] = []
     errors: list[ParseError] = []
+    account_col: Optional[int] = ACCOUNT_COL
 
     for line_no, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -219,10 +266,11 @@ def parse_paste(text: str) -> tuple[list[dict], list[ParseError]]:
         if not cells:
             continue
         if _is_header_row(cells):
+            account_col = _account_col_from_header(cells)
             continue
 
         try:
-            row = _parse_row(cells)
+            row = _parse_row(cells, account_col)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             errors.append(ParseError(line_no=line_no, raw=line, error=str(e)))
             continue

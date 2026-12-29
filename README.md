@@ -16,6 +16,7 @@ Paste your TradeStation order exports, and TradeBook automatically groups execut
 ### Data Import
 
 - **Paste-to-import**: paste TradeStation order exports directly into the app (tab-delimited)
+- **Accounts**: add an `Account` column at the end of the paste and every fill, trade, and position is kept per account (see [Accounts](#accounts) below). Pastes without it work as before
 - **Smart dedup**: import-hash prevents duplicate executions on re-paste
 - **Trade builder**: state machine groups fills into logical trades (Long/Short), computing VWAP entry/exit prices, gross/net P&L, and hold duration. Resilient — a single bad fill is reported as an error and the state machine resets, preserving completed trades that came before it
 - **Partial closes (scale-outs)**: when you exit only part of a position (e.g. sell 600 of 1,140 shares), the trade stays a single **open** position — it isn't counted as a closed trade or added to any stat until the whole position is flat — but it now tracks the realized P&L on the closed slice so the process is visible. Open Positions shows the remaining shares + capital, and the Trades row shows the closed-slice realized P&L (marked provisional). When the remainder finally closes, it collapses into one closed trade over the full share count
@@ -23,6 +24,14 @@ Paste your TradeStation order exports, and TradeBook automatically groups execut
 - **Pre-import backup**: automatic SQLite snapshot before every import so bad pastes can be rolled back
 - **Inline preview editing**: parse a paste, fix typos directly on NEW rows in the preview table before importing — Delete key removes selected rows, right-click "Remove from preview" works on multi-selects
 - **Bulk apply risk**: assign a planned risk-per-trade across imported fills in one step (drives R-multiple analytics later)
+
+### Accounts
+
+- **One filter for the whole window**: the button to the right of the tabs ticks one or several accounts, and Dashboard, Calendar, Reports, Trades, Journal, open positions, and P&L goals all follow. Nothing ticked means every account. The choice is remembered. Briefs and Strategies are documents rather than trades, so they always show in full; a new brief is generated from the accounts you have ticked
+- **Positions never mix**: the same ticker held in two accounts is two trades, each with its own P&L, and an oversell in one account is never covered by shares in the other
+- **Coming from an earlier version**: your existing trades start with no account. Use `File → Assign account…` to give them all one, or answer the prompt that appears the first time you paste rows that name an account. Do this before importing if you hold open positions, because a position can only be closed by fills in the same account
+- **Moving trades**: select them on the Trades tab, then right-click → **Set account…**. Notes, tags, and stops move along. The move is refused, with nothing changed, if a fill already exists in the target account or if two trades would merge and lose notes
+- **Private by default**: account names live only in your local database and settings. They are not written into briefs
 
 ### Dashboard
 
@@ -47,9 +56,9 @@ A free-positioning canvas of draggable, resizable, minimizable chart cards. Drop
 
 ### Trades
 
-- **Sortable table**: 11 columns (date, symbol, direction, entry/exit price, shares, gross/net P&L, commission, hold time, plus a stop-loss column). Open trades pin to the bottom regardless of sort order. A partially-closed open trade shows its remaining shares as `540 (of 1,140)` and displays the closed slice's realized P&L in the P&L cells, marked provisional (`~$2.85*`, muted tone, with a hover tooltip) until the position fully closes
+- **Sortable table**: 12 columns (date, symbol, direction, entry/exit price, shares, gross/net P&L, commission, hold time, account, plus a stop-loss column). The account column appears once you have trades with an account. Open trades pin to the bottom regardless of sort order. A partially-closed open trade shows its remaining shares as `540 (of 1,140)` and displays the closed slice's realized P&L in the P&L cells, marked provisional (`~$2.85*`, muted tone, with a hover tooltip) until the position fully closes
 - **Full filter bar**: date range presets, custom dates, multi-select symbol, direction, win/loss, hold-time bounds — defaults to showing all trades
-- **Multi-select actions**: right-click to Hide, Delete (with confirmation), Edit (manual trades), Set / Clear stop loss; bulk "Delete all visible"
+- **Multi-select actions**: right-click to Hide, Delete (with confirmation), Edit (manual trades), Set / Clear stop loss, Set account; bulk "Delete all visible"
 - **Soft delete + recycle bin**: deletes go to a recycle bin (`File → Recycle bin…`) for 30 days; restore brings the trade back with its journal entry, tags, and stop loss intact
 - **Manual trade entry**: hand-record trades via `+ New manual trade` for fills that didn't come through TradeStation (broker outages, off-platform executions, demo entries)
 - **Stop-loss + R-multiple**: attach a planned-stop price (or risk-dollar amount) per trade; the Reports tab's By R-Multiple sub-tab buckets outcomes by R
@@ -123,8 +132,8 @@ Each report includes a sortable data table and a category bar chart with a Table
 - **Restore from backup**: `File → Restore from backup…` browses both folders, lists snapshot age + trade count, takes a safety snapshot of the current DB before swapping
 - **Atomic imports**: insert + rebuild runs in a single SQLite transaction; failures roll back cleanly
 - **Recycle bin**: deleted trades sit in `deleted_trades` for 30 days with full JSON snapshots (executions + journal + tags) — restore brings them back as new rows; auto-purge runs on startup
-- **Hidden trades**: soft-hide trades from view without deleting data — keyed by `(symbol, entry_time, direction)` so hide state survives `rebuild_trades` drops
-- **Journal + tag preservation across rebuild**: re-importing fills no longer wipes notes — `rebuild_trades` snapshots journal entries, tag links, and stop-loss prices by `(symbol, entry_time, direction)` and re-links them after the rebuild
+- **Hidden trades**: soft-hide trades from view without deleting data — keyed by `(account, symbol, entry_time, direction)` so hide state survives `rebuild_trades` drops
+- **Journal + tag preservation across rebuild**: re-importing fills no longer wipes notes — `rebuild_trades` snapshots journal entries, tag links, and stop-loss prices by `(account, symbol, entry_time, direction)` and re-links them after the rebuild
 
 ### Input Validation
 
@@ -232,6 +241,7 @@ Trade_Tracker/
 │   │   └── new_trade.py           #   Paste preview + import flow
 │   ├── dialogs/
 │   │   ├── _geometry.py           #   DialogGeometryMixin (persist window position)
+│   │   ├── assign_account.py      #   Pick or type an account for some trades
 │   │   ├── bin_config.py          #   Price / hold-time bin edge editor
 │   │   ├── chart_card_config.py   #   Drag-reorder + check chart cards
 │   │   ├── chart_palette.py       #   Per-card color override picker
@@ -249,6 +259,7 @@ Trade_Tracker/
 │   │   ├── stop_loss.py           #   Set/clear stop on selected trades
 │   │   └── tag_picker.py          #   Assign tags to a trade
 │   └── widgets/
+│       ├── account_filter.py      #   Window-wide account picker beside the tabs
 │       ├── calendar_grid.py       #   Custom-painted Mon-Fri heatmap
 │       ├── chart_palette.py       #   ChartPalette + global hub + per-widget overrides
 │       ├── chart_registry.py      #   ChartCardDef registry (key, label, default size)
@@ -300,20 +311,20 @@ Trade_Tracker/
 
 ### Import Flow
 
-1. Copy your TradeStation order history (tab-delimited rows)
+1. Copy your TradeStation order history (tab-delimited rows): Entered, Type, Symbol, Order Status, Stop, Limit, Filled Price, Quantity, Filled/Canceled, Qty Filled, Qty Left, Commission, and optionally Account as the last column
 2. Paste into the **New Trade** tab
 3. The parser extracts filled orders, flags duplicates and errors in a preview table
 4. Optionally edit NEW rows inline (typo fixes, override prices) and trim unwanted rows with Delete
 5. Click **Import** — a pre-import backup is taken, then:
    - Executions are inserted with `INSERT OR IGNORE` (dedup via import hash)
-   - The trade builder groups executions into logical trades by symbol + chronological order
+   - The trade builder groups executions into logical trades by account + symbol + chronological order
    - Import-time risk is applied (stop-loss derived from declared risk per trade)
    - The daily summary table is rebuilt
 6. The app switches to the **Trades** tab showing your new trades
 
 ### Trade Builder Logic
 
-The trade builder is a per-symbol state machine:
+The trade builder is a state machine per account and symbol:
 
 - **Buy** opens a Long position; **Sell Short** opens a Short position
 - **Sell** closes a Long; **Buy to Cover** closes a Short
@@ -332,7 +343,7 @@ All data lives in a single SQLite database (`data/tradebook.db`):
 | `trades` | Logical trades derived from executions |
 | `trade_executions` | Join table linking trades to their fills |
 | `daily_summary` | Aggregated P&L by exit date |
-| `hidden_trades` | Soft-hidden trade markers (keyed by symbol/entry_time/direction) |
+| `hidden_trades` | Soft-hidden trade markers (keyed by account/symbol/entry_time/direction) |
 | `journal_entries` | Rich text notes per trade |
 | `journal_attachments` | Binary file storage (SHA-256 deduped) |
 | `tags` | User-defined colored labels |
@@ -364,6 +375,7 @@ Backups are stored under `backups/auto/` (auto-pruned, capped at 5) and `backups
 Every persisted preference is registered in `gui/settings_keys.py` so there's a single grep target.
 
 - **Window geometry + state**: saved/restored via `QSettings` (registry on Windows, INI on other platforms)
+- **Account filter**: the ticked accounts
 - **Zoom levels**: per-table font/row scaling persisted across sessions
 - **Dashboard layout**: chart card position/size/minimized state per preset, plus per-card palette overrides
 - **Dashboard chart presets**: named layout snapshots, applied via the toolbar preset bar

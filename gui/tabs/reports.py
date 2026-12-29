@@ -75,9 +75,12 @@ class ReportsTab(QWidget):
         get_conn: Callable,
         settings: Optional[QSettings] = None,
         parent=None,
+        *,
+        get_accounts: Optional[Callable[[], Optional[list[str]]]] = None,
     ):
         super().__init__(parent)
         self._get_conn = get_conn
+        self._get_accounts = get_accounts or (lambda: None)
         self._settings = settings
         self._filtered_cache: list[dict] = []
         # Cache of the full closed-trade list. Populated by `refresh` and
@@ -166,7 +169,7 @@ class ReportsTab(QWidget):
             self._all_closed = preloaded_closed
         else:
             self._all_closed = db_manager.fetch_closed_trades(
-                self._get_conn(),
+                self._get_conn(), self._get_accounts(),
             )
         symbols = sorted({
             t.get("symbol", "")

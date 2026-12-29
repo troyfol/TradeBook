@@ -346,6 +346,17 @@ QToolButton {
 QToolButton:hover {
     background-color: #3c3c3c;
 }
+
+/* Account filter beside the main tabs. */
+QToolButton#AccountFilter {
+    padding: 4px 26px 4px 12px;
+    margin: 0 8px 4px 8px;
+}
+QToolButton#AccountFilter::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 8px;
+}
 QToolButton:pressed, QToolButton:checked {
     background-color: #094771;
     border: 1px solid #00A3FF;

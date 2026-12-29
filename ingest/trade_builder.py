@@ -1,6 +1,9 @@
 """Group filled executions into logical trades.
 
-State machine per symbol (chronological order, Type column is authoritative):
+State machine per account + symbol (chronological order, Type column is
+authoritative). Accounts never mix: a buy in one and a sell in another are
+two positions, not one round trip.
+
     Buy            → open / add to Long
     Sell           → reduce / close Long
     Sell Short     → open / add to Short
@@ -71,6 +74,11 @@ RESOLUTION_LABELS = {
 }
 
 
+def _label(symbol: str, account: str) -> str:
+    """How a message names a position: the account only when there is one."""
+    return f"{symbol} [{account}]" if account else symbol
+
+
 class FlipInstance(str):
     """One block of shares that couldn't be paired against a position.
 
@@ -84,18 +92,18 @@ class FlipInstance(str):
     __slots__ = (
         "symbol", "import_hash", "entered_at", "type", "direction",
         "filled_price", "position_shares", "fill_shares", "excess_shares",
-        "avg_entry_price",
+        "avg_entry_price", "account",
     )
 
     def __new__(
         cls, *, symbol: str, import_hash: str, entered_at: datetime,
         type: str, direction: str, filled_price: float,
         position_shares: int, fill_shares: int, excess_shares: int,
-        avg_entry_price: float,
+        avg_entry_price: float, account: str = "",
     ) -> "FlipInstance":
         flip = "Long→Short" if direction == DIR_LONG else "Short→Long"
         self = super().__new__(cls, (
-            f"{symbol}: {type} at {entered_at} would flip {flip} — "
+            f"{_label(symbol, account)}: {type} at {entered_at} would flip {flip} — "
             f"{fill_shares} share(s) against a {position_shares}-share "
             f"position, {excess_shares} unmatched"
         ))
@@ -109,6 +117,7 @@ class FlipInstance(str):
         self.fill_shares = fill_shares
         self.excess_shares = excess_shares
         self.avg_entry_price = avg_entry_price
+        self.account = account
         return self
 
     @property
@@ -159,6 +168,7 @@ class BuiltTrade:
     realized_pnl: Optional[float] = None
     realized_net_pnl: Optional[float] = None
     execution_hashes: list[str] = field(default_factory=list)
+    account: str = ""
 
 
 def _vwap(fills: list[dict]) -> tuple[float, int]:
@@ -170,7 +180,8 @@ def _vwap(fills: list[dict]) -> tuple[float, int]:
 
 
 def _finalize(symbol: str, direction: str, entry_fills: list[dict],
-              exit_fills: list[dict], is_open: bool) -> BuiltTrade:
+              exit_fills: list[dict], is_open: bool,
+              account: str = "") -> BuiltTrade:
     avg_entry, entry_shares = _vwap(entry_fills)
     entry_time = min(f["entered_at"] for f in entry_fills)
     entry_commission = sum(f["commission"] for f in entry_fills)
@@ -210,6 +221,7 @@ def _finalize(symbol: str, direction: str, entry_fills: list[dict],
             realized_pnl=realized_pnl,
             realized_net_pnl=realized_net_pnl,
             execution_hashes=execution_hashes,
+            account=account,
         )
 
     avg_exit, _ = _vwap(exit_fills)
@@ -243,6 +255,7 @@ def _finalize(symbol: str, direction: str, entry_fills: list[dict],
         # None to avoid double-reporting.
         closed_shares=entry_shares,
         execution_hashes=execution_hashes,
+        account=account,
     )
 
 
@@ -309,8 +322,9 @@ def _build_for_symbol(
     symbol: str,
     fills: list[dict],
     resolutions: Optional[dict[str, str]] = None,
+    account: str = "",
 ) -> tuple[list[BuiltTrade], list[str]]:
-    """State-machine over one symbol's fills.
+    """State-machine over one symbol's fills within one account.
 
     Returns ``(trades, errors)``. ``errors`` holds plain strings for
     structural problems and :class:`FlipInstance` objects (which *are*
@@ -344,7 +358,9 @@ def _build_for_symbol(
 
     def _close(is_open: bool = False) -> None:
         trades.append(
-            _finalize(symbol, direction, entry_fills, exit_fills, is_open)
+            _finalize(
+                symbol, direction, entry_fills, exit_fills, is_open, account,
+            )
         )
 
     def _handle_overshoot(fill: dict, qty: int) -> None:
@@ -368,6 +384,7 @@ def _build_for_symbol(
             fill_shares=qty,
             excess_shares=qty - held,
             avg_entry_price=avg_entry,
+            account=account,
         )
         mode = resolutions.get(flip.import_hash)
 
@@ -419,7 +436,8 @@ def _build_for_symbol(
                     direction = DIR_SHORT
                 else:
                     raise TradeBuilderError(
-                        f"{symbol}: '{t}' at {fill['entered_at']} "
+                        f"{_label(symbol, account)}: '{t}' at "
+                        f"{fill['entered_at']} "
                         f"has no open position"
                     )
                 entry_fills = [fill]
@@ -450,7 +468,8 @@ def _build_for_symbol(
                     _reset()
             else:
                 raise TradeBuilderError(
-                    f"{symbol}: unexpected '{t}' on open {direction} "
+                    f"{_label(symbol, account)}: unexpected '{t}' on open "
+                    f"{direction} "
                     f"at {fill['entered_at']}"
                 )
         except TradeBuilderError as e:
@@ -485,15 +504,15 @@ def build_trades(
     ``resolutions`` maps ``import_hash`` → ``RESOLUTION_*``; a flip with
     a recorded answer is applied silently.
     """
-    by_symbol: dict[str, list[dict]] = defaultdict(list)
+    by_position: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for ex in executions:
-        by_symbol[ex["symbol"]].append(ex)
+        by_position[(ex.get("account") or "", ex["symbol"])].append(ex)
 
     all_trades: list[BuiltTrade] = []
     errors: list[str] = []
-    for symbol, fills in by_symbol.items():
+    for (account, symbol), fills in by_position.items():
         sym_trades, sym_errors = _build_for_symbol(
-            symbol, fills, resolutions,
+            symbol, fills, resolutions, account,
         )
         all_trades.extend(sym_trades)
         errors.extend(sym_errors)

@@ -77,6 +77,11 @@ class JournalTradeModel(QAbstractTableModel):
         row = self._rows[index.row()]
         key = self.COLUMNS[index.column()][0]
 
+        if role == Qt.ItemDataRole.ToolTipRole:
+            # The list is too narrow for an account column, but the same
+            # ticker can be open in two accounts at once.
+            return f"Account: {row['account']}" if row.get("account") else None
+
         if role == Qt.ItemDataRole.DisplayRole:
             return self._format(row, key)
 

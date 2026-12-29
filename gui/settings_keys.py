@@ -28,6 +28,13 @@ ZOOM_TRADES = "zoom/trades"
 ZOOM_NEW_TRADE_PREVIEW = "zoom/new_trade_preview"
 
 
+# ---- Accounts --------------------------------------------------------------
+
+# Window-wide account filter: JSON list of ticked accounts, "" standing for
+# trades with no account. Empty list = all accounts.
+ACCOUNTS_SELECTED = "accounts/selected"
+
+
 # ---- Dashboard -------------------------------------------------------------
 
 DASHBOARD_CARD_ORDER = "dashboard/stat_card_order"

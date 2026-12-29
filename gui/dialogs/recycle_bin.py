@@ -62,9 +62,10 @@ class RecycleBinDialog(DialogGeometryMixin, QDialog):
         intro.setWordWrap(True)
         intro.setObjectName("hintLabel")
 
-        self.table = QTableWidget(0, 5, self)
+        self.table = QTableWidget(0, 6, self)
         self.table.setHorizontalHeaderLabels([
             "Deleted", "Symbol", "Direction", "Entry time", "Net P&L",
+            "Account",
         ])
         self.table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows,
@@ -136,6 +137,9 @@ class RecycleBinDialog(DialogGeometryMixin, QDialog):
             )
             self.table.setItem(
                 r, 4, QTableWidgetItem(_fmt_pnl(row.get("net_pnl"))),
+            )
+            self.table.setItem(
+                r, 5, QTableWidgetItem(row.get("account") or "—"),
             )
 
     def _selected_deleted_ids(self) -> list[int]:

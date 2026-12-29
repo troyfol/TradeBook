@@ -47,6 +47,7 @@ class TradeTableModel(QAbstractTableModel):
         net_pnl          / "Net P&L"
         total_commission / "Commission"
         hold_duration_seconds / "Hold"
+        account          / "Account"
     """
 
     COLUMNS: list[tuple[str, str]] = [
@@ -61,6 +62,7 @@ class TradeTableModel(QAbstractTableModel):
         ("net_pnl", "Net P&L"),
         ("total_commission", "Commission"),
         ("hold_duration_seconds", "Hold"),
+        ("account", "Account"),
     ]
 
     # Right-aligned columns (numeric).
@@ -209,7 +211,7 @@ class TradeTableModel(QAbstractTableModel):
                 total = int(row.get("total_shares") or 0)
                 return f"{_open_shares(row):,} (of {total:,})"
 
-        if val is None:
+        if val is None or val == "":
             return "—"
 
         if key == "stop_loss_price":

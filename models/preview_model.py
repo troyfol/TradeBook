@@ -27,7 +27,9 @@ from PySide6.QtGui import QColor
 from config import (
     TYPE_BUY, TYPE_SELL, TYPE_SELL_SHORT, TYPE_BUY_TO_COVER,
 )
-from ingest.tradestation_parser import compute_import_hash
+from ingest.tradestation_parser import (
+    compute_import_hash, normalize_account,
+)
 
 STATE_NEW = "new"
 STATE_DUPLICATE = "duplicate"
@@ -57,13 +59,14 @@ class PreviewTableModel(QAbstractTableModel):
         ("filled_price", "Filled Price"),
         ("qty_filled", "Qty Filled"),
         ("commission", "Commission"),
+        ("account", "Account"),
     ]
 
     # Cells users can edit inline on NEW rows. (Status / order_status
     # are computed; editing them would just confuse dedup semantics.)
     _EDITABLE = {
         "entered_at", "type", "raw_symbol", "filled_price",
-        "qty_filled", "commission",
+        "qty_filled", "commission", "account",
     }
 
     _RIGHT_ALIGNED = {"filled_price", "qty_filled", "commission"}
@@ -102,6 +105,13 @@ class PreviewTableModel(QAbstractTableModel):
         self._rows = keep
         self.endResetModel()
         return removed
+
+    def set_account(self, indices: list[int], account: str) -> int:
+        """Put the NEW rows among ``indices`` into ``account``."""
+        col = [k for k, _label in self.COLUMNS].index("account")
+        return sum(
+            self.setData(self.index(i, col), account) for i in indices
+        )
 
     # ---- Qt model API -----------------------------------------------------
 
@@ -270,7 +280,8 @@ class PreviewTableModel(QAbstractTableModel):
                 f"  Symbol:  {m.get('symbol')}\n"
                 f"  Type:    {m.get('type')}\n"
                 f"  Price:   {m.get('filled_price')}\n"
-                f"  Qty:     {m.get('qty_filled')}"
+                f"  Qty:     {m.get('qty_filled')}\n"
+                f"  Account: {m.get('account') or 'none'}"
             )
         if row.state == STATE_ERROR:
             return f"Parse error: {row.error_message}\n\nRaw line:\n{row.raw_line}"
@@ -319,6 +330,8 @@ class PreviewTableModel(QAbstractTableModel):
                 if s.casefold() == canon.casefold():
                     return canon
             return _INVALID
+        if key == "account":
+            return normalize_account(s)
         return s
 
 

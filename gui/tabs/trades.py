@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from analytics.reports import FilterSpec, apply_filters
+from gui.dialogs.assign_account import AssignAccountDialog
 from gui.dialogs.manual_trade import ManualTradeDialog
 from gui.dialogs.stop_loss import StopLossDialog
 from gui.widgets.report_filter_bar import ReportFilterBar
@@ -64,9 +65,20 @@ class TradesTab(QWidget):
     # MainWindow routes this to a tab switch.
     goto_new_trade_requested = Signal()
 
-    def __init__(self, get_conn: Callable, parent=None):
+    # Emitted after a change that can move trades between accounts, so the
+    # window can update the account filter and every other tab.
+    accounts_changed = Signal()
+
+    def __init__(
+        self,
+        get_conn: Callable,
+        parent=None,
+        *,
+        get_accounts: Optional[Callable[[], Optional[list[str]]]] = None,
+    ):
         super().__init__(parent)
         self._get_conn = get_conn
+        self._get_accounts = get_accounts or (lambda: None)
         self._date_filter: Optional[date] = None
         self._all_trades: list[dict] = []
 
@@ -164,7 +176,7 @@ class TradesTab(QWidget):
         self.btn_delete_all = QPushButton("Delete all visible", self)
         self.btn_delete_all.setToolTip(
             "Delete every trade currently shown in the table "
-            "(respects the active date filter). Deletions go to the "
+            "(respects the active filters). Deletions go to the "
             "Recycle Bin and can be restored within 30 days."
         )
         self.btn_delete_all.clicked.connect(self._on_delete_all_visible)
@@ -225,8 +237,13 @@ class TradesTab(QWidget):
             self._all_trades = preloaded_trades
         else:
             self._all_trades = db_manager.fetch_trades_for_display(
-                self._get_conn(),
+                self._get_conn(), accounts=self._get_accounts(),
             )
+        # An all-dashes column is noise for anyone not using accounts.
+        self.table.setColumnHidden(
+            [k for k, _label in self.model.COLUMNS].index("account"),
+            not any(t.get("account") for t in self._all_trades),
+        )
         symbols = sorted({
             t.get("symbol", "") for t in self._all_trades if t.get("symbol")
         })
@@ -332,6 +349,9 @@ class TradesTab(QWidget):
         stop_action = menu.addAction(
             "Set stop loss…" if n == 1 else f"Set stop loss… ({n})"
         )
+        account_action = menu.addAction(
+            "Set account…" if n == 1 else f"Set account… ({n})"
+        )
         clear_stop_action = None
         if n == 1 and selected[0].get("stop_loss_price") is not None:
             clear_stop_action = menu.addAction("Clear stop loss")
@@ -348,6 +368,8 @@ class TradesTab(QWidget):
             self._edit_manual_trade(selected[0])
         elif chosen == stop_action:
             self._set_stop_for_rows(selected)
+        elif chosen == account_action:
+            self._set_account_for_rows(selected)
         elif clear_stop_action is not None and chosen == clear_stop_action:
             db_manager.set_stop_loss(
                 self._get_conn(), int(selected[0]["id"]), None,
@@ -361,6 +383,7 @@ class TradesTab(QWidget):
         for r in rows:
             db_manager.hide_trade(
                 conn, r["symbol"], r["entry_time"], r["direction"],
+                r.get("account") or "",
             )
         self.refresh()
 
@@ -441,18 +464,62 @@ class TradesTab(QWidget):
         ]
         dlg = ExecutionsDialog(
             self._get_conn, self, trade_ids=selected or None,
+            accounts=self._get_accounts(),
         )
         dlg.exec()
         if dlg.mutated:
             self.refresh()
+            self.accounts_changed.emit()
+
+    # ---- accounts --------------------------------------------------------
+
+    def _known_accounts(self) -> list[str]:
+        return [a for a in db_manager.fetch_accounts(self._get_conn()) if a]
+
+    def _default_account(self) -> str:
+        """The account a new trade most likely belongs to: the only one on
+        screen, or the only one there is. Otherwise left for the user."""
+        candidates = self._get_accounts() or self._known_accounts()
+        return candidates[0] if len(candidates) == 1 else ""
+
+    def _set_account_for_rows(self, rows: list[dict]) -> None:
+        current = {r.get("account") or "" for r in rows}
+        dlg = AssignAccountDialog(
+            f"Move {len(rows)} trade(s) to which account? Their fills move "
+            "with them. Leave it empty for no account.",
+            self._known_accounts(),
+            current=current.pop() if len(current) == 1 else "",
+            allow_blank=True,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            db_manager.assign_account(
+                self._get_conn(), dlg.account(),
+                [int(r["id"]) for r in rows],
+            )
+        except db_manager.AccountAssignmentError as e:
+            QMessageBox.warning(
+                self, "Account not changed",
+                f"Nothing was changed: {e}.",
+            )
+            return
+        self.refresh()
+        self.accounts_changed.emit()
 
     def _on_new_manual_trade(self) -> None:
-        dlg = ManualTradeDialog(parent=self)
+        dlg = ManualTradeDialog(
+            accounts=self._known_accounts(),
+            default_account=self._default_account(),
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         vals = dlg.values()
         db_manager.insert_manual_trade(self._get_conn(), **vals)
         self.refresh()
+        self.accounts_changed.emit()
 
     def _edit_manual_trade(self, row: dict) -> None:
         # Re-pull the full row so we have every column (display rows
@@ -460,7 +527,9 @@ class TradesTab(QWidget):
         full = db_manager.fetch_trade(self._get_conn(), int(row["id"]))
         if full is None:
             return
-        dlg = ManualTradeDialog(existing=full, parent=self)
+        dlg = ManualTradeDialog(
+            existing=full, accounts=self._known_accounts(), parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         vals = dlg.values()
@@ -468,6 +537,7 @@ class TradesTab(QWidget):
             self._get_conn(), int(row["id"]), **vals,
         )
         self.refresh()
+        self.accounts_changed.emit()
 
     # ---- stop-loss entry -------------------------------------------------
 

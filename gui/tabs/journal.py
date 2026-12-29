@@ -80,9 +80,12 @@ class JournalTab(QWidget):
         get_conn: Callable[[], sqlite3.Connection],
         settings: Optional[QSettings] = None,
         parent=None,
+        *,
+        get_accounts: Optional[Callable[[], Optional[list[str]]]] = None,
     ):
         super().__init__(parent)
         self._get_conn = get_conn
+        self._get_accounts = get_accounts or (lambda: None)
         self._settings = settings
 
         # Selection state.
@@ -304,7 +307,9 @@ class JournalTab(QWidget):
         if preloaded_trades is not None:
             self._all_trades = preloaded_trades
         else:
-            self._all_trades = db_manager.fetch_trades_for_display(conn)
+            self._all_trades = db_manager.fetch_trades_for_display(
+                conn, accounts=self._get_accounts(),
+            )
         # Re-seed the journal-id cache from ground truth; from here
         # `_save_current_notes` maintains it incrementally.
         self._journal_ids = db_manager.trade_ids_with_journal(conn)
@@ -671,6 +676,7 @@ class JournalTab(QWidget):
             tag_names=tag_names,
             search_text=self.search_edit.text().strip(),
             include_images=include_images,
+            accounts=self._get_accounts(),
         )
 
     def _on_generate_brief(self) -> None:

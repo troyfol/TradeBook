@@ -65,9 +65,12 @@ class CalendarTab(QWidget):
         get_conn: Callable,
         settings: Optional[QSettings] = None,
         parent=None,
+        *,
+        get_accounts: Optional[Callable[[], Optional[list[str]]]] = None,
     ):
         super().__init__(parent)
         self._get_conn = get_conn
+        self._get_accounts = get_accounts or (lambda: None)
         self._settings = settings
 
         today = date.today()
@@ -208,7 +211,7 @@ class CalendarTab(QWidget):
             self._closed_cache = preloaded_closed
         else:
             self._closed_cache = db_manager.fetch_closed_trades(
-                self._get_conn(),
+                self._get_conn(), self._get_accounts(),
             )
         cm = build_month(self._closed_cache, self._year, self._month)
         self.grid.set_month(cm)

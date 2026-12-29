@@ -62,7 +62,10 @@ def _resource_root() -> Path:
 #         extra shares, leave it open (flipped), or close it to P&L.
 #         Resolved fills stay visibly contested in Manage Executions,
 #         which is now scoped to the trades you have selected.
-APP_VERSION = "2.1.0"
+# 2.2.0 — brokerage accounts: an optional Account column in the paste,
+#         positions built per account, and one account filter for every
+#         tab. Existing trades get theirs via File → Assign account….
+APP_VERSION = "2.2.0"
 
 PROJECT_ROOT = _project_root()
 RESOURCE_ROOT = _resource_root()

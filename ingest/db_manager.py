@@ -5,7 +5,7 @@ Scope:
     - insert_executions: INSERT OR IGNORE with dedup via import_hash
     - rebuild_trades: drop & recreate trades / trade_executions from current
       executions, snapshotting journal entries + tag links by
-      (symbol, entry_time, direction) so they survive the rebuild (Phase 7).
+      (account, symbol, entry_time, direction) so they survive the rebuild.
     - Phase 7 CRUD: journal entries, attachments (BLOB w/ sha256 dedup),
       tags, trade_tags, journal-text search.
 """
@@ -99,7 +99,9 @@ CREATE TABLE IF NOT EXISTS executions (
     -- close_to_pnl / leave_open (the fill is reconciled but not clean),
     -- or by hand via right-click. delete_extra leaves it 0 — nothing
     -- ambiguous remains once the extra shares are gone.
-    contested INTEGER NOT NULL DEFAULT 0
+    contested INTEGER NOT NULL DEFAULT 0,
+    -- Brokerage account the fill belongs to. '' = none recorded.
+    account TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_executions_symbol_entered
@@ -140,7 +142,9 @@ CREATE TABLE IF NOT EXISTS trades (
     -- ones instead of silently mixing the two.
     stop_is_derived BOOLEAN NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- Brokerage account, copied from the fills. '' = none recorded.
+    account TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_trades_entry_time ON trades(entry_time);
@@ -189,15 +193,16 @@ CREATE TABLE IF NOT EXISTS journal_attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_sha ON journal_attachments(sha256);
 
 
--- Hidden trades: keyed by (symbol, entry_time, direction) so hide state
--- survives rebuild_trades drops. Matches the deterministic-identity tuple
--- we'll adopt in Phase 7 for journal preservation.
+-- Hidden trades: keyed by (account, symbol, entry_time, direction) so hide
+-- state survives rebuild_trades drops. Same deterministic identity tuple
+-- that journal preservation uses.
 CREATE TABLE IF NOT EXISTS hidden_trades (
     symbol TEXT NOT NULL,
     entry_time TIMESTAMP NOT NULL,
     direction TEXT NOT NULL,
     hidden_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (symbol, entry_time, direction)
+    account TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, symbol, entry_time, direction)
 );
 
 -- Phase 9: generated briefs — user-editable documents that aggregate
@@ -269,7 +274,8 @@ CREATE TABLE IF NOT EXISTS deleted_trades (
     entry_time TIMESTAMP NOT NULL,
     net_pnl REAL,                       -- denormalized for list display
     is_manual BOOLEAN NOT NULL DEFAULT 0,
-    snapshot_json TEXT NOT NULL         -- {trade, executions, journal, tag_ids}
+    snapshot_json TEXT NOT NULL,        -- {trade, executions, journal, tag_ids}
+    account TEXT NOT NULL DEFAULT ''    -- denormalized for list display
 );
 CREATE INDEX IF NOT EXISTS idx_deleted_trades_deleted_at
     ON deleted_trades(deleted_at DESC);
@@ -344,6 +350,16 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE briefs ADD COLUMN thumbnail_ids TEXT")
     if not _column_exists(conn, "strategies", "thumbnail_ids"):
         conn.execute("ALTER TABLE strategies ADD COLUMN thumbnail_ids TEXT")
+    # Accounts. Existing rows start with none; the user assigns them from
+    # the app (File → Assign account…), which also refreshes the hashes.
+    for table in ("executions", "trades", "deleted_trades"):
+        if not _column_exists(conn, table, "account"):
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN account "
+                "TEXT NOT NULL DEFAULT ''"
+            )
+    if not _column_exists(conn, "hidden_trades", "account"):
+        _rekey_hidden_trades(conn)
     # Existing DBs predate idx_trades_is_manual — CREATE INDEX IF NOT
     # EXISTS is idempotent and cheap on an indexed-already path, so we
     # can run it unconditionally rather than introspecting the catalog.
@@ -352,6 +368,43 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         "ON trades(is_manual)"
     )
     conn.commit()
+
+
+def _rekey_hidden_trades(conn: sqlite3.Connection) -> None:
+    """Add ``account`` to the hidden_trades primary key.
+
+    SQLite can't alter a primary key in place, so the table is copied.
+    One transaction: a crash midway leaves the original table untouched.
+    """
+    conn.commit()
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE hidden_trades_rekeyed (
+                symbol TEXT NOT NULL,
+                entry_time TIMESTAMP NOT NULL,
+                direction TEXT NOT NULL,
+                hidden_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                account TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account, symbol, entry_time, direction)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO hidden_trades_rekeyed "
+            "(symbol, entry_time, direction, hidden_at) "
+            "SELECT symbol, entry_time, direction, hidden_at "
+            "FROM hidden_trades"
+        )
+        conn.execute("DROP TABLE hidden_trades")
+        conn.execute(
+            "ALTER TABLE hidden_trades_rekeyed RENAME TO hidden_trades"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -420,8 +473,8 @@ def insert_executions(
                 entered_at, type, symbol, raw_symbol, symbol_extension,
                 extension_type, order_status, stop_price, limit_price,
                 filled_price, quantity, filled_canceled_at, qty_filled,
-                qty_left, commission, source_file, import_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                qty_left, commission, source_file, import_hash, account
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ex["entered_at"], ex["type"], ex["symbol"], ex["raw_symbol"],
@@ -429,6 +482,7 @@ def insert_executions(
                 ex["stop_price"], ex["limit_price"], ex["filled_price"],
                 ex["quantity"], ex["filled_canceled_at"], ex["qty_filled"],
                 ex["qty_left"], ex["commission"], source, ex["import_hash"],
+                ex.get("account") or "",
             ),
         )
         if cur.rowcount == 1:
@@ -446,7 +500,7 @@ def _fetch_executions_as_dicts(conn: sqlite3.Connection) -> list[dict]:
         SELECT id, entered_at, type, symbol, raw_symbol, symbol_extension,
                extension_type, order_status, stop_price, limit_price,
                filled_price, quantity, filled_canceled_at, qty_filled,
-               qty_left, commission, import_hash
+               qty_left, commission, import_hash, account
         FROM executions
         -- Match tradestation_parser.parse_paste's admission rule, which
         -- is qty-based rather than status-based: a UROut / Rejected row
@@ -479,8 +533,45 @@ def _fetch_executions_as_dicts(conn: sqlite3.Connection) -> list[dict]:
             "qty_left": r["qty_left"],
             "commission": r["commission"],
             "import_hash": r["import_hash"],
+            "account": r["account"],
         })
     return rows
+
+
+def _trade_key(row) -> tuple:
+    """A trade's identity across rebuilds (row ids change every time)."""
+    return (
+        row["account"], row["symbol"], row["entry_time"], row["direction"],
+    )
+
+
+def _moved_account_matcher(built_keys: list[tuple], saved_keys: set[tuple]):
+    """Map a rebuilt trade's key to the key its notes were saved under.
+
+    Normally the two are the same. They differ when the user moved the
+    trade's fills to another account, and an exact lookup would then drop
+    the journal, tags and stop without a word. A saved key no rebuilt
+    trade claims is handed to a rebuilt trade that matches it on
+    everything but the account — only when the pairing is unambiguous on
+    both sides, so notes never land on the wrong trade.
+    """
+    built = set(built_keys)
+    orphans: dict[tuple, list[tuple]] = {}
+    for k in saved_keys - built:
+        orphans.setdefault(k[1:], []).append(k)
+    newcomers: dict[tuple, int] = {}
+    for k in built - saved_keys:
+        newcomers[k[1:]] = newcomers.get(k[1:], 0) + 1
+
+    def match(key: tuple) -> tuple:
+        if key in saved_keys:
+            return key
+        candidates = orphans.get(key[1:], [])
+        if len(candidates) == 1 and newcomers.get(key[1:]) == 1:
+            return candidates[0]
+        return key
+
+    return match
 
 
 def rebuild_trades(
@@ -491,8 +582,10 @@ def rebuild_trades(
     Drops non-manual trades and rebuilds them from `executions`. Manual
     trades (is_manual=1) are preserved. Journal entries and tag links on
     derived trades survive the drop because we snapshot them keyed by
-    (symbol, entry_time, direction) and re-link after rebuild — same
-    deterministic identity tuple as `hidden_trades`.
+    (account, symbol, entry_time, direction) and re-link after rebuild —
+    same deterministic identity tuple as `hidden_trades`. A trade whose
+    fills were moved to another account is still recognised by the other
+    three parts, as long as only one trade fits.
 
     Set ``auto_commit=False`` when the caller owns the transaction (the
     import flow does). Committing here unconditionally used to end the
@@ -516,45 +609,54 @@ def rebuild_trades(
     journal_snapshot: dict[tuple, tuple[str, _dt.datetime]] = {}
     for r in cur.execute(
         """
-        SELECT t.symbol, t.entry_time, t.direction, j.notes, j.created_at
+        SELECT t.account, t.symbol, t.entry_time, t.direction,
+               j.notes, j.created_at
         FROM journal_entries j
         JOIN trades t ON t.id = j.trade_id
         WHERE t.is_manual = 0
         """
     ).fetchall():
-        key = (r["symbol"], r["entry_time"], r["direction"])
+        key = _trade_key(r)
         journal_snapshot[key] = (r["notes"], r["created_at"])
 
     tag_snapshot: dict[tuple, list[int]] = {}
     for r in cur.execute(
         """
-        SELECT t.symbol, t.entry_time, t.direction, tt.tag_id
+        SELECT t.account, t.symbol, t.entry_time, t.direction, tt.tag_id
         FROM trade_tags tt
         JOIN trades t ON t.id = tt.trade_id
         WHERE t.is_manual = 0
         """
     ).fetchall():
-        key = (r["symbol"], r["entry_time"], r["direction"])
+        key = _trade_key(r)
         tag_snapshot.setdefault(key, []).append(r["tag_id"])
 
-    # Phase 12: stop-loss survives rebuild_trades too — same
-    # (symbol, entry_time, direction) identity tuple.
+    # Phase 12: stop-loss survives rebuild_trades too — same identity.
     stop_snapshot: dict[tuple, tuple[Optional[float], int]] = {}
     for r in cur.execute(
         """
-        SELECT symbol, entry_time, direction, stop_loss_price,
+        SELECT account, symbol, entry_time, direction, stop_loss_price,
                stop_is_derived
         FROM trades
         WHERE is_manual = 0 AND stop_loss_price IS NOT NULL
         """
     ).fetchall():
-        key = (r["symbol"], r["entry_time"], r["direction"])
+        key = _trade_key(r)
         # Carry the derived flag with the price — restoring the stop but
         # losing the flag would silently promote a back-filled stop into
         # a user-planned one on every rebuild.
         stop_snapshot[key] = (
             r["stop_loss_price"], int(r["stop_is_derived"] or 0),
         )
+
+    match_key = _moved_account_matcher(
+        built_keys=[
+            (t.account, t.symbol, t.entry_time, t.direction) for t in trades
+        ],
+        saved_keys=(
+            set(journal_snapshot) | set(tag_snapshot) | set(stop_snapshot)
+        ),
+    )
 
     # Delete derived trades (manual trades have no rows in trade_executions
     # but are distinguished by is_manual = 1)
@@ -570,8 +672,8 @@ def rebuild_trades(
                 avg_entry_price, avg_exit_price, total_shares,
                 total_commission, gross_pnl, net_pnl,
                 hold_duration_seconds, is_open, is_manual,
-                closed_shares, realized_pnl, realized_net_pnl
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                closed_shares, realized_pnl, realized_net_pnl, account
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
             """,
             (
                 t.symbol, t.direction, t.entry_time, t.exit_time,
@@ -579,6 +681,7 @@ def rebuild_trades(
                 t.total_commission, t.gross_pnl, t.net_pnl,
                 t.hold_duration_seconds, 1 if t.is_open else 0,
                 t.closed_shares, t.realized_pnl, t.realized_net_pnl,
+                t.account,
             ),
         )
         trade_id = cur.lastrowid
@@ -593,7 +696,7 @@ def rebuild_trades(
 
         # ---- restore journal + tag links + stop-loss if this trade
         # matches a snapshot ----
-        key = (t.symbol, t.entry_time, t.direction)
+        key = match_key((t.account, t.symbol, t.entry_time, t.direction))
         if key in journal_snapshot:
             notes, created_at = journal_snapshot[key]
             cur.execute(
@@ -624,22 +727,54 @@ def rebuild_trades(
 
 # --- display / mutation helpers (Phase 2) -----------------------------------
 
-def fetch_closed_trades(conn: sqlite3.Connection) -> list[dict]:
+# The three trade reads below take ``accounts``: None means every account, a
+# collection limits the result to those ('' = trades with no account).
+
+def _account_sql(
+    column: str, accounts: Optional[Iterable[str]],
+) -> tuple[str, list[str]]:
+    """``("AND col IN (…)", params)`` for an account filter, or no-op."""
+    if accounts is None:
+        return "", []
+    wanted = sorted(set(accounts))
+    if not wanted:
+        return "AND 0", []
+    return f"AND {column} IN ({','.join('?' * len(wanted))})", wanted
+
+
+def fetch_accounts(conn: sqlite3.Connection) -> list[str]:
+    """Every account in use, sorted. Includes '' if anything has none."""
+    return [
+        r["account"] for r in conn.execute(
+            "SELECT account FROM trades UNION SELECT account FROM executions "
+            "ORDER BY account COLLATE NOCASE"
+        ).fetchall()
+    ]
+
+
+def fetch_closed_trades(
+    conn: sqlite3.Connection,
+    accounts: Optional[Iterable[str]] = None,
+) -> list[dict]:
     """Return closed trades (net_pnl not null) ordered by exit_time ascending.
 
     Used by analytics / dashboard. Ignores the hidden_trades filter since
     hide is a UI-level concept specific to the Trades tab.
     """
-    sql = """
+    clause, params = _account_sql("account", accounts)
+    sql = f"""
         SELECT *
         FROM trades
-        WHERE exit_time IS NOT NULL AND net_pnl IS NOT NULL
+        WHERE exit_time IS NOT NULL AND net_pnl IS NOT NULL {clause}
         ORDER BY exit_time ASC, id ASC
     """
-    return [dict(r) for r in conn.execute(sql).fetchall()]
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def fetch_open_trades(conn: sqlite3.Connection) -> list[dict]:
+def fetch_open_trades(
+    conn: sqlite3.Connection,
+    accounts: Optional[Iterable[str]] = None,
+) -> list[dict]:
     """Return currently-open trades ordered by entry_time ascending.
 
     A trade is considered open when ``exit_time IS NULL`` — covers both
@@ -647,43 +782,49 @@ def fetch_open_trades(conn: sqlite3.Connection) -> list[dict]:
     explicitly entered with no exit. Hidden trades are omitted because
     "open positions" is a live operational view, not a journal browse.
     """
-    sql = """
+    clause, params = _account_sql("t.account", accounts)
+    sql = f"""
         SELECT t.*
         FROM trades t
         LEFT JOIN hidden_trades h
           ON h.symbol = t.symbol
          AND h.entry_time = t.entry_time
          AND h.direction = t.direction
+         AND h.account = t.account
         WHERE t.exit_time IS NULL
-          AND h.symbol IS NULL
+          AND h.symbol IS NULL {clause}
         ORDER BY t.entry_time ASC, t.id ASC
     """
-    return [dict(r) for r in conn.execute(sql).fetchall()]
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
 def fetch_trades_for_display(
     conn: sqlite3.Connection,
     include_hidden: bool = False,
+    accounts: Optional[Iterable[str]] = None,
 ) -> list[dict]:
     """Return trade rows ordered newest-first, optionally including hidden."""
+    clause, params = _account_sql("t.account", accounts)
     if include_hidden:
-        sql = """
+        sql = f"""
             SELECT t.*, 0 AS is_hidden
             FROM trades t
+            WHERE 1 {clause}
             ORDER BY t.entry_time DESC, t.id DESC
         """
     else:
-        sql = """
+        sql = f"""
             SELECT t.*, 0 AS is_hidden
             FROM trades t
             LEFT JOIN hidden_trades h
               ON h.symbol = t.symbol
              AND h.entry_time = t.entry_time
              AND h.direction = t.direction
-            WHERE h.symbol IS NULL
+             AND h.account = t.account
+            WHERE h.symbol IS NULL {clause}
             ORDER BY t.entry_time DESC, t.id DESC
         """
-    return [dict(r) for r in conn.execute(sql).fetchall()]
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
 def hide_trade(
@@ -691,13 +832,15 @@ def hide_trade(
     symbol: str,
     entry_time: _dt.datetime,
     direction: str,
+    account: str = "",
 ) -> None:
     conn.execute(
         """
-        INSERT OR IGNORE INTO hidden_trades (symbol, entry_time, direction)
-        VALUES (?, ?, ?)
+        INSERT OR IGNORE INTO hidden_trades
+            (symbol, entry_time, direction, account)
+        VALUES (?, ?, ?, ?)
         """,
-        (symbol, entry_time, direction),
+        (symbol, entry_time, direction, account),
     )
     conn.commit()
 
@@ -707,13 +850,15 @@ def unhide_trade(
     symbol: str,
     entry_time: _dt.datetime,
     direction: str,
+    account: str = "",
 ) -> None:
     conn.execute(
         """
         DELETE FROM hidden_trades
         WHERE symbol = ? AND entry_time = ? AND direction = ?
+          AND account = ?
         """,
-        (symbol, entry_time, direction),
+        (symbol, entry_time, direction, account),
     )
     conn.commit()
 
@@ -1491,6 +1636,7 @@ def insert_manual_trade(
     total_shares: int,
     total_commission: float = 0.0,
     stop_loss_price: Optional[float] = None,
+    account: str = "",
 ) -> int:
     """Insert a hand-recorded trade and return its id.
 
@@ -1517,9 +1663,9 @@ def insert_manual_trade(
             avg_entry_price, avg_exit_price, total_shares,
             total_commission, gross_pnl, net_pnl,
             hold_duration_seconds, is_open, is_manual, stop_loss_price,
-            closed_shares
+            closed_shares, account
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         """,
         (
             symbol, direction, entry_time, exit_time,
@@ -1530,6 +1676,7 @@ def insert_manual_trade(
             # every share realized. Left at the schema default of 0, a
             # closed manual trade contradicted its own total_shares.
             0 if is_open else int(total_shares),
+            account,
         ),
     )
     conn.commit()
@@ -1549,6 +1696,7 @@ def update_manual_trade(
     total_shares: int,
     total_commission: float = 0.0,
     stop_loss_price: Optional[float] = None,
+    account: str = "",
 ) -> bool:
     """Update an existing manual trade. No-op (returns False) for
     derived trades — those are owned by the trade builder."""
@@ -1574,7 +1722,7 @@ def update_manual_trade(
                avg_entry_price = ?, avg_exit_price = ?, total_shares = ?,
                total_commission = ?, gross_pnl = ?, net_pnl = ?,
                hold_duration_seconds = ?, is_open = ?, stop_loss_price = ?,
-               closed_shares = ?, updated_at = CURRENT_TIMESTAMP
+               closed_shares = ?, account = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
         """,
         (
@@ -1582,7 +1730,7 @@ def update_manual_trade(
             avg_entry_price, avg_exit_price, total_shares,
             total_commission, gross, net, hold,
             1 if is_open else 0, stop_loss_price,
-            0 if is_open else int(total_shares), trade_id,
+            0 if is_open else int(total_shares), account, trade_id,
         ),
     )
     conn.commit()
@@ -1922,13 +2070,14 @@ def soft_delete_trade(
     cur.execute(
         """
         INSERT INTO deleted_trades
-            (symbol, direction, entry_time, net_pnl, is_manual, snapshot_json)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (symbol, direction, entry_time, net_pnl, is_manual,
+             snapshot_json, account)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             t.get("symbol"), t.get("direction"), t.get("entry_time"),
             t.get("net_pnl"), 1 if t.get("is_manual") else 0,
-            json.dumps(snapshot),
+            json.dumps(snapshot), t.get("account") or "",
         ),
     )
     conn.commit()
@@ -1961,13 +2110,13 @@ def soft_delete_trades(
             """
             INSERT INTO deleted_trades
                 (symbol, direction, entry_time, net_pnl, is_manual,
-                 snapshot_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+                 snapshot_json, account)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 t.get("symbol"), t.get("direction"), t.get("entry_time"),
                 t.get("net_pnl"), 1 if t.get("is_manual") else 0,
-                json.dumps(snap),
+                json.dumps(snap), t.get("account") or "",
             ),
         )
     conn.commit()
@@ -1981,7 +2130,7 @@ def fetch_deleted_trades(conn: sqlite3.Connection) -> list[dict]:
         dict(r) for r in conn.execute(
             """
             SELECT id, deleted_at, symbol, direction, entry_time,
-                   net_pnl, is_manual
+                   net_pnl, is_manual, account
             FROM deleted_trades
             ORDER BY deleted_at DESC, id DESC
             """
@@ -2050,9 +2199,9 @@ def restore_deleted_trade(
             avg_entry_price, avg_exit_price, total_shares,
             total_commission, gross_pnl, net_pnl,
             hold_duration_seconds, is_open, is_manual, stop_loss_price,
-            created_at, updated_at
+            account, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         """,
         (
@@ -2066,6 +2215,7 @@ def restore_deleted_trade(
             1 if t.get("is_open") else 0,
             1 if t.get("is_manual") else 0,
             t.get("stop_loss_price"),
+            t.get("account") or "",
         ),
     )
     new_trade_id = int(cur.lastrowid)
@@ -2080,9 +2230,10 @@ def restore_deleted_trade(
                     entered_at, type, symbol, raw_symbol, symbol_extension,
                     extension_type, order_status, stop_price, limit_price,
                     filled_price, quantity, filled_canceled_at, qty_filled,
-                    qty_left, commission, source_file, import_hash
+                    qty_left, commission, source_file, import_hash,
+                    account
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _parse_iso_dt(ex.get("entered_at")),
@@ -2094,7 +2245,7 @@ def restore_deleted_trade(
                     _parse_iso_dt(ex.get("filled_canceled_at")),
                     ex.get("qty_filled"), ex.get("qty_left"),
                     ex.get("commission") or 0.0, ex.get("source_file"),
-                    ex.get("import_hash"),
+                    ex.get("import_hash"), ex.get("account") or "",
                 ),
             )
             new_exec_id = int(cur.lastrowid)
@@ -2154,20 +2305,21 @@ def restore_deleted_trade(
     final_id = new_trade_id
     if not t.get("is_manual"):
         rebuild_trades(conn)
-        # Look up the rebuilt trade — its (symbol, entry_time,
+        # Look up the rebuilt trade — its (account, symbol, entry_time,
         # direction) identity matches what we just restored, so we
         # can hand back the new canonical id.
         row = conn.execute(
             """
             SELECT id FROM trades
             WHERE symbol = ? AND entry_time = ? AND direction = ?
-              AND is_manual = 0
+              AND account = ? AND is_manual = 0
             LIMIT 1
             """,
             (
                 t.get("symbol"),
                 _parse_iso_dt(t.get("entry_time")),
                 t.get("direction"),
+                t.get("account") or "",
             ),
         ).fetchone()
         if row is not None:
@@ -2214,6 +2366,7 @@ def fetch_executions_with_links(
     contested_only: bool = False,
     symbol: Optional[str] = None,
     trade_ids: Optional[list[int]] = None,
+    accounts: Optional[Iterable[str]] = None,
 ) -> list[dict]:
     """Executions plus the id of the trade each one was grouped into.
 
@@ -2226,7 +2379,8 @@ def fetch_executions_with_links(
     ``trade_id`` is None for a fill the builder never placed in a trade.
     ``ungrouped_only`` narrows to those; ``contested_only`` narrows to
     fills flagged by a flip resolution or by hand; ``symbol`` filters
-    case-insensitively on the parsed root symbol.
+    case-insensitively on the parsed root symbol; ``accounts`` limits the
+    list to those accounts (None = all).
     """
     # GROUP BY e.id: a single fill can belong to TWO trades when a flip is
     # resolved as leave_open (it closes one position and opens the
@@ -2253,6 +2407,10 @@ def fetch_executions_with_links(
     if symbol:
         where.append("UPPER(e.symbol) LIKE ?")
         params.append(f"%{symbol.strip().upper()}%")
+    if accounts is not None:
+        clause, account_params = _account_sql("e.account", accounts)
+        where.append(clause.removeprefix("AND "))
+        params.extend(account_params)
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " GROUP BY e.id ORDER BY e.entered_at DESC, e.id DESC"
@@ -2265,7 +2423,7 @@ def fetch_executions_with_links(
 EDITABLE_EXECUTION_FIELDS = frozenset({
     "entered_at", "type", "raw_symbol", "order_status", "filled_price",
     "quantity", "filled_canceled_at", "qty_filled", "qty_left",
-    "commission",
+    "commission", "account",
 })
 
 
@@ -2287,7 +2445,9 @@ def update_execution(
     execution's hash (i.e. the user made this row identical to one that
     already exists). Returns False if the id doesn't exist.
     """
-    from ingest.tradestation_parser import compute_import_hash, parse_symbol
+    from ingest.tradestation_parser import (
+        compute_import_hash, normalize_account, parse_symbol,
+    )
 
     row = conn.execute(
         "SELECT * FROM executions WHERE id = ?", (execution_id,),
@@ -2300,6 +2460,7 @@ def update_execution(
         if k in EDITABLE_EXECUTION_FIELDS:
             merged[k] = v
 
+    merged["account"] = normalize_account(merged.get("account"))
     root, ext, ext_type = parse_symbol(str(merged.get("raw_symbol") or ""))
     merged["symbol"] = root
     merged["symbol_extension"] = ext
@@ -2313,7 +2474,8 @@ def update_execution(
                symbol_extension = ?, extension_type = ?, order_status = ?,
                stop_price = ?, limit_price = ?, filled_price = ?,
                quantity = ?, filled_canceled_at = ?, qty_filled = ?,
-               qty_left = ?, commission = ?, import_hash = ?
+               qty_left = ?, commission = ?, import_hash = ?,
+               account = ?
          WHERE id = ?
         """,
         (
@@ -2324,7 +2486,7 @@ def update_execution(
             merged["filled_price"], merged["quantity"],
             merged["filled_canceled_at"], merged["qty_filled"],
             merged["qty_left"], merged["commission"],
-            merged["import_hash"], execution_id,
+            merged["import_hash"], merged["account"], execution_id,
         ),
     )
     if auto_commit:
@@ -2352,6 +2514,186 @@ def delete_executions(
     if auto_commit:
         conn.commit()
     return cur.rowcount
+
+
+# --- Accounts ---------------------------------------------------------------
+#
+# The account lives on the fill; trades inherit it from their fills. Manual
+# trades have no fills and carry their own.
+
+
+class AccountAssignmentError(Exception):
+    """An account couldn't be assigned; nothing was changed."""
+
+
+def count_without_account(conn: sqlite3.Connection) -> int:
+    """How many trades and ungrouped fills have no account yet."""
+    (trades,) = conn.execute(
+        "SELECT COUNT(*) FROM trades WHERE account = ''"
+    ).fetchone()
+    (loose,) = conn.execute(
+        "SELECT COUNT(*) FROM executions e WHERE e.account = '' AND NOT "
+        "EXISTS (SELECT 1 FROM trade_executions te "
+        "        WHERE te.execution_id = e.id)"
+    ).fetchone()
+    return int(trades) + int(loose)
+
+
+def assign_account(
+    conn: sqlite3.Connection,
+    account: str,
+    trade_ids: Optional[list[int]] = None,
+) -> int:
+    """Put trades into ``account``. Returns the number of trades moved.
+
+    With ``trade_ids``, moves those trades and their fills, plus any trade
+    sharing a fill with them (a flip can belong to two). Without,
+    moves everything that has no account yet — trades, ungrouped fills,
+    hidden markers and recycle-bin entries — which is how a database from
+    before accounts existed gets its first one.
+
+    All or nothing. Raises ``AccountAssignmentError`` and changes nothing if
+    a fill already exists in the target account, or if the regrouping would
+    lose notes, tags or stops (two positions merging into one).
+    """
+    from ingest.tradestation_parser import normalize_account
+
+    account = normalize_account(account)
+    if not account and trade_ids is None:
+        raise ValueError("an account is required")
+
+    conn.commit()
+    try:
+        moved = _assign_account(conn, account, trade_ids)
+        conn.commit()
+        return moved
+    except sqlite3.IntegrityError as e:
+        conn.rollback()
+        raise AccountAssignmentError(
+            "at least one of these fills already exists in that account"
+        ) from e
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _assign_account(
+    conn: sqlite3.Connection, account: str, trade_ids: Optional[list[int]],
+) -> int:
+    if trade_ids is None:
+        trades = conn.execute(
+            "SELECT id, account, symbol, entry_time, direction FROM trades "
+            "WHERE account = ''"
+        ).fetchall()
+        exec_ids = [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM executions WHERE account = ''"
+            ).fetchall()
+        ]
+    else:
+        trade_ids = _with_shared_fills(conn, trade_ids)
+        ph = ",".join("?" * len(trade_ids))
+        trades = conn.execute(
+            "SELECT id, account, symbol, entry_time, direction FROM trades "
+            f"WHERE id IN ({ph}) AND account <> ?", [*trade_ids, account],
+        ).fetchall()
+        ph = ",".join("?" * len(trades))
+        exec_ids = [
+            r["execution_id"] for r in conn.execute(
+                "SELECT DISTINCT execution_id FROM trade_executions "
+                f"WHERE trade_id IN ({ph})", [t["id"] for t in trades],
+            ).fetchall()
+        ]
+
+    before = _annotation_counts(conn)
+
+    for execution_id in exec_ids:
+        update_execution(
+            conn, execution_id, {"account": account}, auto_commit=False,
+        )
+    for t in trades:
+        conn.execute(
+            "UPDATE trades SET account = ? WHERE id = ?", (account, t["id"]),
+        )
+        conn.execute(
+            "UPDATE OR REPLACE hidden_trades SET account = ? "
+            "WHERE account = ? AND symbol = ? AND entry_time = ? "
+            "AND direction = ?",
+            (account, t["account"], t["symbol"], t["entry_time"],
+             t["direction"]),
+        )
+    if trade_ids is None:
+        _assign_account_in_bin(conn, account)
+
+    if exec_ids:
+        rebuild_trades(conn, auto_commit=False)
+        after = _annotation_counts(conn)
+        if any(a < b for a, b in zip(after, before)):
+            raise AccountAssignmentError(
+                "these fills would merge with trades already in that "
+                "account, and notes, tags or stops would be lost"
+            )
+    return len(trades)
+
+
+def _annotation_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
+    """Journal entries, tag links and stops — what a rebuild must keep."""
+    return tuple(conn.execute(
+        "SELECT (SELECT COUNT(*) FROM journal_entries), "
+        "       (SELECT COUNT(*) FROM trade_tags), "
+        "       (SELECT COUNT(*) FROM trades "
+        "        WHERE stop_loss_price IS NOT NULL)"
+    ).fetchone())
+
+
+def _with_shared_fills(
+    conn: sqlite3.Connection, trade_ids: list[int],
+) -> list[int]:
+    """``trade_ids`` plus every trade linked to them through a fill."""
+    found = {int(t) for t in trade_ids}
+    while True:
+        ph = ",".join("?" * len(found))
+        linked = {
+            r["trade_id"] for r in conn.execute(
+                "SELECT DISTINCT b.trade_id FROM trade_executions a "
+                "JOIN trade_executions b ON b.execution_id = a.execution_id "
+                f"WHERE a.trade_id IN ({ph})", sorted(found),
+            ).fetchall()
+        }
+        if linked <= found:
+            return sorted(found)
+        found |= linked
+
+
+def _assign_account_in_bin(conn: sqlite3.Connection, account: str) -> None:
+    """Give account-less recycle-bin entries an account, snapshot included,
+    so restoring one later puts it where the rest of the trades went."""
+    from ingest.tradestation_parser import compute_import_hash
+
+    for row in conn.execute(
+        "SELECT id, snapshot_json FROM deleted_trades WHERE account = ''"
+    ).fetchall():
+        try:
+            snap = json.loads(row["snapshot_json"])
+            snap["trade"]["account"] = account
+            for ex in snap.get("executions") or []:
+                ex["account"] = account
+                ex["import_hash"] = compute_import_hash({
+                    **ex,
+                    "entered_at": _parse_iso_dt(ex.get("entered_at")),
+                    "filled_canceled_at": _parse_iso_dt(
+                        ex.get("filled_canceled_at")
+                    ),
+                })
+        except (ValueError, TypeError, KeyError):
+            # An unreadable snapshot can't be restored anyway; the recycle
+            # bin offers to purge it.
+            continue
+        conn.execute(
+            "UPDATE deleted_trades SET account = ?, snapshot_json = ? "
+            "WHERE id = ?",
+            (account, json.dumps(snap), row["id"]),
+        )
 
 
 # --- Phase 22: position-flip resolution ------------------------------------

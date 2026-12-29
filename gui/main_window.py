@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QSettings, Signal
+from PySide6.QtCore import QByteArray, QSettings, Qt, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QDialog, QMainWindow, QMessageBox, QStatusBar, QTabWidget,
@@ -21,6 +21,7 @@ from config import (
     APP_VERSION, AUTO_BACKUPS_DIR, BACKUPS_DIR, DB_PATH,
     MANUAL_BACKUPS_DIR,
 )
+from gui.dialogs.assign_account import AssignAccountDialog
 from gui.dialogs.r_multiple_settings import RMultipleSettingsDialog
 from gui.dialogs.recycle_bin import RecycleBinDialog
 from gui.dialogs.restore_backup import RestoreBackupDialog
@@ -32,6 +33,7 @@ from gui.settings_keys import (
 )
 from ingest import db_manager
 from gui.tabs.dashboard import DashboardTab
+from gui.widgets.account_filter import AccountFilterButton, account_label
 from gui.widgets.chart_palette import init_palette
 from gui.tabs.calendar_tab import CalendarTab
 from gui.tabs.reports import ReportsTab
@@ -70,18 +72,27 @@ class MainWindow(QMainWindow):
         self._build_menu_bar()
 
         self.tabs = QTabWidget(self)
+
+        # Account filter for the whole window. Built before the tabs: they
+        # load their trades as they are created.
+        self.account_filter = AccountFilterButton(self._settings, self)
+        self.account_filter.set_available(db_manager.fetch_accounts(self.conn))
+        accounts = self.account_filter.selected
+
         self.dashboard_tab = DashboardTab(
-            lambda: self.conn, self._settings, self,
+            lambda: self.conn, self._settings, self, get_accounts=accounts,
         )
         self.calendar_tab = CalendarTab(
-            lambda: self.conn, self._settings, self,
+            lambda: self.conn, self._settings, self, get_accounts=accounts,
         )
         self.reports_tab = ReportsTab(
-            lambda: self.conn, self._settings, self,
+            lambda: self.conn, self._settings, self, get_accounts=accounts,
         )
-        self.trades_tab = TradesTab(lambda: self.conn, self)
+        self.trades_tab = TradesTab(
+            lambda: self.conn, self, get_accounts=accounts,
+        )
         self.journal_tab = JournalTab(
-            lambda: self.conn, self._settings, self,
+            lambda: self.conn, self._settings, self, get_accounts=accounts,
         )
         self.briefs_tab = BriefsTab(
             lambda: self.conn, self._settings, self,
@@ -103,6 +114,15 @@ class MainWindow(QMainWindow):
         # Land on Dashboard — that's where the user-facing summary
         # lives now that the chart cards have moved in.
         self.tabs.setCurrentWidget(self.dashboard_tab)
+
+        self.tabs.setCornerWidget(
+            self.account_filter, Qt.Corner.TopRightCorner,
+        )
+        self.account_filter.selection_changed.connect(
+            self._on_account_filter_changed
+        )
+        self.trades_tab.accounts_changed.connect(self.refresh_all)
+        self.new_trade_tab.accounts_assigned.connect(self.refresh_all)
 
         self.setCentralWidget(self.tabs)
 
@@ -161,18 +181,31 @@ class MainWindow(QMainWindow):
         here and pass it through so we don't hit the DB 4-5 times for
         identical data.
         """
-        all_trades = db_manager.fetch_trades_for_display(self.conn)
-        closed_trades = db_manager.fetch_closed_trades(self.conn)
-        self.trades_tab.refresh(preloaded_trades=all_trades)
-        self.dashboard_tab.refresh(preloaded_closed=closed_trades)
-        self.calendar_tab.refresh(preloaded_closed=closed_trades)
-        self.reports_tab.refresh(preloaded_closed=closed_trades)
-        self.journal_tab.refresh(preloaded_trades=all_trades)
+        self.account_filter.set_available(db_manager.fetch_accounts(self.conn))
+        self._refresh_trade_tabs()
         self.briefs_tab.refresh()
         self.strategies_tab.refresh()
         self._update_status()
 
     # ---- internals ---------------------------------------------------------
+
+    def _refresh_trade_tabs(self) -> None:
+        """Reload every tab that shows trades, for the chosen accounts."""
+        accounts = self.account_filter.selected()
+        all_trades = db_manager.fetch_trades_for_display(
+            self.conn, accounts=accounts,
+        )
+        closed_trades = db_manager.fetch_closed_trades(self.conn, accounts)
+        self.trades_tab.refresh(preloaded_trades=all_trades)
+        self.dashboard_tab.refresh(preloaded_closed=closed_trades)
+        self.calendar_tab.refresh(preloaded_closed=closed_trades)
+        self.reports_tab.refresh(preloaded_closed=closed_trades)
+        self.journal_tab.refresh(preloaded_trades=all_trades)
+
+    def _on_account_filter_changed(self) -> None:
+        # The trade being journaled may be about to leave the list.
+        self.journal_tab.flush_pending_save()
+        self._refresh_trade_tabs()
 
     def _on_calendar_drilldown(self, d) -> None:
         self.trades_tab.set_date_filter(d)
@@ -201,7 +234,21 @@ class MainWindow(QMainWindow):
             msg = "Imported 1 new execution."
         else:
             msg = f"Imported {n_new} new executions."
-        self.statusBar().showMessage(msg, STATUS_MSG_DURATION_MS)
+        duration = STATUS_MSG_DURATION_MS
+        shown = self.account_filter.selected()
+        if shown is not None:
+            hidden = sorted(
+                account_label(a)
+                for a in self.new_trade_tab.last_import_accounts
+                if a not in shown
+            )
+            if hidden:
+                msg += (
+                    "  Not all are shown: the account filter hides "
+                    f"{', '.join(hidden)}."
+                )
+                duration = 0  # stays until something replaces it
+        self.statusBar().showMessage(msg, duration)
 
     def _update_status(self) -> None:
         try:
@@ -251,6 +298,10 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act_recycle)
 
         file_menu.addSeparator()
+
+        act_account = QAction("Assign account…", self)
+        act_account.triggered.connect(self._on_assign_account)
+        file_menu.addAction(act_account)
 
         act_r = QAction("R-multiple settings…", self)
         act_r.triggered.connect(self._on_edit_r_settings)
@@ -385,6 +436,39 @@ class MainWindow(QMainWindow):
             # Restoring brings rows back to `trades`; every tab needs
             # to re-pull.
             self.refresh_all()
+
+    def _on_assign_account(self) -> None:
+        """Give every trade that has no account yet the same one."""
+        n = db_manager.count_without_account(self.conn)
+        if n == 0:
+            QMessageBox.information(
+                self, "Assign account",
+                "Every trade already has an account.\n\n"
+                "To move trades to another one, select them on the Trades "
+                "tab, then right-click → Set account…",
+            )
+            return
+        dlg = AssignAccountDialog(
+            f"{n} trade(s) have no account. Which one do they belong to?",
+            db_manager.fetch_accounts(self.conn), parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.journal_tab.flush_pending_save()
+        try:
+            backups_mod.create_backup(self.conn, AUTO_BACKUPS_DIR)
+            db_manager.assign_account(self.conn, dlg.account())
+        except (OSError, sqlite3.Error,
+                db_manager.AccountAssignmentError) as e:
+            QMessageBox.warning(
+                self, "Account not assigned", f"Nothing was changed: {e}.",
+            )
+            return
+        self.refresh_all()
+        self.statusBar().showMessage(
+            f"Assigned {n} trade(s) to {dlg.account()}.",
+            STATUS_MSG_DURATION_MS,
+        )
 
     def _on_edit_r_settings(self) -> None:
         dlg = RMultipleSettingsDialog(self._settings, self)

@@ -44,6 +44,9 @@ class BriefFilters:
     tag_names: list[str] = field(default_factory=list)  # human-readable
     search_text: str = ""
     include_images: bool = False
+    # None = every account. Deliberately left out of the title and the
+    # document: briefs get exported and shared, account numbers shouldn't.
+    accounts: Optional[list[str]] = None
 
     def has_date_range(self) -> bool:
         if self.date_from is None and self.date_to is None:
@@ -220,7 +223,7 @@ def _format_entry_time(t: dict) -> str:
 
 def _build_trade_header(t: dict) -> str:
     """Build the per-trade section header — e.g.
-    ``RAYA — Long — 2026-04-11 09:42 — Net P&L: +$14.14``."""
+    ``AAPL — Long — 2026-01-05 09:45 — Net P&L: +$25.00``."""
     parts = [
         _html_escape(t.get("symbol") or "?"),
         _html_escape(t.get("direction") or ""),
@@ -285,7 +288,9 @@ def generate_brief(
     if filters.tag_ids:
         _intersect(db_manager.trade_ids_with_any_tag(conn, filters.tag_ids))
 
-    all_trades = db_manager.fetch_trades_for_display(conn)
+    all_trades = db_manager.fetch_trades_for_display(
+        conn, accounts=filters.accounts,
+    )
     trades = [
         t for t in all_trades
         if _matches_filters(t, filters, journal_ids, matching_ids)

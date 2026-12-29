@@ -125,9 +125,12 @@ class DashboardTab(QWidget):
         get_conn: Callable,
         settings: Optional[QSettings] = None,
         parent=None,
+        *,
+        get_accounts: Optional[Callable[[], Optional[list[str]]]] = None,
     ):
         super().__init__(parent)
         self._get_conn = get_conn
+        self._get_accounts = get_accounts or (lambda: None)
         self._settings = settings
         self._card_widgets: list[StatCard] = []
         # Make sure the chart palette is bound to the same store we'll
@@ -1011,7 +1014,9 @@ class DashboardTab(QWidget):
         if preloaded_closed is not None:
             all_closed = preloaded_closed
         else:
-            all_closed = db_manager.fetch_closed_trades(self._get_conn())
+            all_closed = db_manager.fetch_closed_trades(
+                self._get_conn(), self._get_accounts(),
+            )
         # Goals + week strip are always evaluated against today's
         # calendar windows, not the user's selected range.
         self.goal_bars.refresh(all_closed)
@@ -1024,7 +1029,9 @@ class DashboardTab(QWidget):
         # date filter. Pulled fresh on every refresh so the card stays
         # in sync with imports.
         try:
-            open_trades = db_manager.fetch_open_trades(self._get_conn())
+            open_trades = db_manager.fetch_open_trades(
+                self._get_conn(), self._get_accounts(),
+            )
         except Exception:
             open_trades = []
         self.chart_open_positions.set_positions(open_trades)

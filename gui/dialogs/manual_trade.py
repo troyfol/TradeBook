@@ -8,7 +8,7 @@ to mis-grouped fills, etc. Stored with ``is_manual=1`` so
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Optional
+from typing import Iterable, Optional
 
 from PySide6.QtCore import QDate, QDateTime, QTime
 from PySide6.QtWidgets import (
@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
 )
 
 from gui.dialogs._geometry import DialogGeometryMixin
+from gui.dialogs.assign_account import make_account_combo
 from gui.widgets.stop_risk_inputs import StopRiskInputs
+from ingest.tradestation_parser import normalize_account
 
 
 class ManualTradeDialog(DialogGeometryMixin, QDialog):
@@ -30,6 +32,8 @@ class ManualTradeDialog(DialogGeometryMixin, QDialog):
         self,
         *,
         existing: Optional[dict] = None,
+        accounts: Iterable[str] = (),
+        default_account: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -47,6 +51,11 @@ class ManualTradeDialog(DialogGeometryMixin, QDialog):
         self.direction_combo = QComboBox(self)
         self.direction_combo.addItem("Long", "Long")
         self.direction_combo.addItem("Short", "Short")
+
+        self.account_combo = make_account_combo(
+            accounts, default_account, self,
+        )
+        self.account_combo.lineEdit().setPlaceholderText("Optional")
 
         now = _dt.datetime.now().replace(second=0, microsecond=0)
         self.entry_dt = QDateTimeEdit(self)
@@ -103,6 +112,7 @@ class ManualTradeDialog(DialogGeometryMixin, QDialog):
         form = QFormLayout()
         form.addRow("Symbol:", self.symbol_edit)
         form.addRow("Direction:", self.direction_combo)
+        form.addRow("Account:", self.account_combo)
         form.addRow("Entry time:", self.entry_dt)
         form.addRow("Entry price:", self.entry_price)
         form.addRow("Shares:", self.shares)
@@ -147,6 +157,7 @@ class ManualTradeDialog(DialogGeometryMixin, QDialog):
 
     def _populate_from_existing(self, t: dict) -> None:
         self.symbol_edit.setText(str(t.get("symbol") or ""))
+        self.account_combo.setCurrentText(str(t.get("account") or ""))
         idx = self.direction_combo.findData(t.get("direction"))
         if idx >= 0:
             self.direction_combo.setCurrentIndex(idx)
@@ -239,4 +250,5 @@ class ManualTradeDialog(DialogGeometryMixin, QDialog):
             "total_shares": int(self.shares.value()),
             "total_commission": float(self.commission.value()),
             "stop_loss_price": self.stop_risk.stop_price(),
+            "account": normalize_account(self.account_combo.currentText()),
         }

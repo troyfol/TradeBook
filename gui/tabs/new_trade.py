@@ -17,13 +17,15 @@ time and do not appear in the preview, matching Phase 1 parser behavior.
 """
 from __future__ import annotations
 
-from typing import Callable
+import sqlite3
+from collections import Counter
+from typing import Callable, Optional
 
 from PySide6.QtCore import QPoint, QSettings, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from config import AUTO_BACKUPS_DIR, BACKUPS_DIR
@@ -32,6 +34,7 @@ from ingest.tradestation_parser import parse_paste
 from models.preview_model import (
     PreviewRow, PreviewTableModel, STATE_DUPLICATE, STATE_ERROR, STATE_NEW,
 )
+from gui.dialogs.assign_account import AssignAccountDialog
 from gui.widgets.zoom_controls import ZoomableTableView, ZoomControls
 
 
@@ -45,10 +48,16 @@ class NewTradeTab(QWidget):
 
     # Emitted after a successful import with the count of new rows inserted.
     import_completed = Signal(int)
+    # Emitted after older trades were given an account from this tab.
+    accounts_assigned = Signal()
 
     def __init__(self, get_conn: Callable, parent=None):
         super().__init__(parent)
         self._get_conn = get_conn
+        # New rows per account in the last import, for the status message.
+        self.last_import_accounts: Counter[str] = Counter()
+        # "Not now" holds until the app restarts.
+        self._assign_declined = False
 
         # --- widgets --------------------------------------------------------
         self.paste_label = QLabel("Paste TradeStation order export:", self)
@@ -56,7 +65,8 @@ class NewTradeTab(QWidget):
         self.paste_area = QPlainTextEdit(self)
         self.paste_area.setPlaceholderText(
             "Paste tab-delimited TradeStation order rows here "
-            "(with or without the header row)..."
+            "(with or without the header row). An Account column at the "
+            "end is optional."
         )
         self.paste_area.setMinimumHeight(140)
 
@@ -69,6 +79,9 @@ class NewTradeTab(QWidget):
         self.lbl_summary.setObjectName("hintLabel")
 
         self.preview_model = PreviewTableModel()
+        self.preview_model.dataChanged.connect(
+            lambda *_: self._refresh_preview_summary()
+        )
         self.preview_table = ZoomableTableView(self)
         self.preview_table.setModel(self.preview_model)
         self.preview_table.setSelectionBehavior(
@@ -169,6 +182,7 @@ class NewTradeTab(QWidget):
             self.lbl_summary.style().polish(self.lbl_summary)
 
         execs, parse_errors = parse_paste(text)
+        self._offer_account_for_existing(execs)
 
         # Dedup check: fast path is the hash index; fallback is a
         # fuzzy lookup (±2 s on entered_at, same symbol/type/price/qty)
@@ -183,7 +197,7 @@ class NewTradeTab(QWidget):
             cur = conn.execute(
                 f"""
                 SELECT import_hash, entered_at, symbol, type,
-                       filled_price, qty_filled
+                       filled_price, qty_filled, account
                 FROM executions
                 WHERE import_hash IN ({placeholders})
                 """,
@@ -192,7 +206,10 @@ class NewTradeTab(QWidget):
             for r in cur.fetchall():
                 existing_map[r["import_hash"]] = dict(r)
 
-            # Fuzzy fallback for any exec whose hash didn't hit.
+            # Fuzzy fallback for any exec whose hash didn't hit. Two
+            # different accounts never match; a missing account on either
+            # side matches any, so an export pasted once with the Account
+            # column and once without isn't imported twice.
             for ex in execs:
                 if ex["import_hash"] in existing_map:
                     continue
@@ -201,12 +218,13 @@ class NewTradeTab(QWidget):
                 cur = conn.execute(
                     """
                     SELECT import_hash, entered_at, symbol, type,
-                           filled_price, qty_filled
+                           filled_price, qty_filled, account
                     FROM executions
                     WHERE symbol = ?
                       AND type = ?
                       AND filled_price = ?
                       AND qty_filled = ?
+                      AND (account = ? OR account = '' OR ? = '')
                       AND abs((julianday(entered_at) - julianday(?))
                               * 86400.0) <= 2.0
                     LIMIT 1
@@ -214,6 +232,7 @@ class NewTradeTab(QWidget):
                     (
                         ex["symbol"], ex["type"],
                         ex["filled_price"], ex["qty_filled"],
+                        ex["account"], ex["account"],
                         ex["entered_at"].isoformat(sep=" "),
                     ),
                 )
@@ -241,15 +260,47 @@ class NewTradeTab(QWidget):
                 rows.append(PreviewRow(state=STATE_NEW, execution=ex))
 
         self.preview_model.set_rows(rows)
+        self._show_summary(rows)
 
-        n_new = sum(1 for r in rows if r.state == STATE_NEW)
-        n_dup = sum(1 for r in rows if r.state == STATE_DUPLICATE)
-        n_err = sum(1 for r in rows if r.state == STATE_ERROR)
-        self.lbl_summary.setText(
-            f"{n_new} new  ·  {n_dup} duplicates  ·  {n_err} errors"
+    def _offer_account_for_existing(self, execs: list[dict]) -> None:
+        """First paste that names an account: ask where the older trades go.
+
+        Trades are built per account, so a position opened before accounts
+        were recorded can't be closed by a fill that has one. Asking here,
+        before dedup, keeps the two halves together. The answer is never
+        pre-filled: this paste may well be the user's second account.
+        """
+        named = sorted({e["account"] for e in execs if e["account"]})
+        if not named or self._assign_declined:
+            return
+        conn = self._get_conn()
+        n = db_manager.count_without_account(conn)
+        if n == 0:
+            return
+        known = sorted(set(named) | set(db_manager.fetch_accounts(conn)))
+        dlg = AssignAccountDialog(
+            f"This paste names an account, but {n} existing trade(s) have "
+            "none. Which account do they belong to?\n\n"
+            "A position that is still open can only be closed by fills in "
+            "the same account.",
+            known,
+            reject_label="Not now",
+            parent=self,
         )
-        self.btn_import.setEnabled(n_new > 0)
-        self.btn_import.setText(f"Import {n_new}" if n_new else "Import")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            self._assign_declined = True
+            return
+        try:
+            backups.create_pre_import_backup(conn, AUTO_BACKUPS_DIR)
+            db_manager.assign_account(conn, dlg.account())
+        except (OSError, sqlite3.Error,
+                db_manager.AccountAssignmentError) as e:
+            QMessageBox.warning(
+                self, "Account not assigned",
+                f"Your existing trades were not changed: {e}.",
+            )
+            return
+        self.accounts_assigned.emit()
 
     def _on_clear(self) -> None:
         self.paste_area.clear()
@@ -385,6 +436,9 @@ class NewTradeTab(QWidget):
                 "re-run an import to rebuild.",
             )
 
+        self.last_import_accounts = Counter(
+            e.get("account") or "" for e in new_execs
+        )
         self._on_clear()
         self.import_completed.emit(inserted)
 
@@ -408,11 +462,32 @@ class NewTradeTab(QWidget):
         remove_action = menu.addAction(
             f"Remove from preview ({n})" if n > 1 else "Remove from preview"
         )
+        account_action = None
+        if any(
+            self.preview_model.row_at(i).state == STATE_NEW
+            for i in sel_indices
+        ):
+            account_action = menu.addAction(
+                f"Set account… ({n})" if n > 1 else "Set account…"
+            )
         chosen = menu.exec(
             self.preview_table.viewport().mapToGlobal(pos)
         )
+        if chosen is None:
+            return
         if chosen == remove_action:
             self._remove_selected_preview_rows()
+        elif chosen == account_action:
+            self._set_account_on_preview(sel_indices)
+
+    def _set_account_on_preview(self, indices: list[int]) -> None:
+        dlg = AssignAccountDialog(
+            "Which account do the selected new rows belong to?",
+            db_manager.fetch_accounts(self._get_conn()),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.preview_model.set_account(indices, dlg.account())
 
     def _selected_preview_rows(self) -> list[int]:
         return sorted({
@@ -429,14 +504,25 @@ class NewTradeTab(QWidget):
 
     def _refresh_preview_summary(self) -> None:
         rows = self.preview_model.rows()
-        n_new = sum(1 for r in rows if r.state == STATE_NEW)
-        n_dup = sum(1 for r in rows if r.state == STATE_DUPLICATE)
-        n_err = sum(1 for r in rows if r.state == STATE_ERROR)
+        self._show_summary(rows)
         if not rows:
             self.lbl_summary.setText("")
-        else:
-            self.lbl_summary.setText(
-                f"{n_new} new  ·  {n_dup} duplicates  ·  {n_err} errors"
+
+    def _show_summary(self, rows: list[PreviewRow]) -> None:
+        new = [r for r in rows if r.state == STATE_NEW]
+        n_new = len(new)
+        n_dup = sum(1 for r in rows if r.state == STATE_DUPLICATE)
+        n_err = sum(1 for r in rows if r.state == STATE_ERROR)
+        text = f"{n_new} new  ·  {n_dup} duplicates  ·  {n_err} errors"
+        # Worth pointing out only to someone who uses accounts.
+        n_blank = sum(1 for r in new if not r.execution.get("account"))
+        if n_blank and (
+            n_blank < n_new or any(db_manager.fetch_accounts(self._get_conn()))
+        ):
+            text += (
+                f"  ·  {n_blank} without an account "
+                "(select them and right-click to set one)"
             )
+        self.lbl_summary.setText(text)
         self.btn_import.setEnabled(n_new > 0)
         self.btn_import.setText(f"Import {n_new}" if n_new else "Import")
